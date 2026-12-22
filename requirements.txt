@@ -1,0 +1,7 @@
+langgraph
+openai
+pydantic
+requests
+feedparser
+beautifulsoup4
+python-dotenv

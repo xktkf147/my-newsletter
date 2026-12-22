@@ -1,0 +1,30 @@
+name: 출근길 교통 브리핑
+
+on:
+  schedule:
+    - cron: "30 21 * * *"        # 세계 표준시 21:30 = 한국 시간 다음 날 06:30 (GitHub가 늦게 시작할 때가 있어 30분 일찍)
+  workflow_dispatch:             # Actions 화면에 실행 버튼을 만든다
+    inputs:
+      dry_run:
+        description: "보내지 않고 로그와 미리보기만 남기기"
+        type: boolean
+        default: true
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20          # 응답이 없으면 20분 뒤에 멈춘다
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+      - run: python newsletter.py --mode traffic
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ secrets.OPENAI_MODEL }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}   # 예약 실행일 때는 0이 되어 실제로 보낸다
