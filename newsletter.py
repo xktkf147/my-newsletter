@@ -2,7 +2,7 @@
 
 실행: python newsletter.py --mode traffic            # 교통 아침 브리핑 (완성)
       python newsletter.py --mode traffic --test-verify  # 검수가 틀린 요약을 거르는지 시험
-      python newsletter.py --mode housing            # 청약 알림 (아직 뼈대)
+      python newsletter.py --mode housing            # 청년 임대주택 새 공고 알림 (새 공고가 있을 때만 발송)
 
 collect(수집) → select(선별) → report(요약, 기사마다 동시에) → verify(검수) → publish(발행)
 """
@@ -10,6 +10,7 @@ collect(수집) → select(선별) → report(요약, 기사마다 동시에) �
 import argparse
 import difflib
 import html
+import json
 import operator
 import os
 import re
@@ -51,7 +52,15 @@ TRAFFIC_CRITERIA = (
     "같은 사건을 다룬 글이 여럿이면 가장 새롭고 자세한 글 하나만 남긴다."
 )
 TRAFFIC_PICK_MIN, TRAFFIC_PICK_MAX = 3, 5  # 고를 기사 수
-HOUSING_CRITERIA = "(6단계에서 독자 조건을 물어보고 정합니다)"
+HOUSING_CRITERIA = (
+    "서울에 사는 만 19~39세 무주택 청년이 직접 신청할 수 있는 임대주택 모집공고"
+    "(행복주택, 청년안심주택, 청년 매입임대, 원룸·도시형생활주택, 나이 제한 없는 국민임대·장기전세 등)와 "
+    "청년이 신청한 공고의 당첨자·예비자 발표, 청년 주거비 지원(청년월세, 임차보증금 이자지원) 소식을 고른다. "
+    "신혼부부·고령자·장애인·특정 직업군 등 다른 계층만 신청할 수 있는 공고, 분양·상가·토지, "
+    "모집이 이미 끝난 공고, 청년과 상관없는 운영 공지는 뺀다."
+)
+HOUSING_MIN_SCORE = 6  # 0~10점 중 이 점수 이상만 보낸다
+SEEN_FILE = Path("state") / "seen.json"  # 이미 확인한 공고를 기억하는 파일
 
 # ---------------------------------------------------------------
 # 소스 주소 (확인 기록: docs/source_check.md)
@@ -62,6 +71,12 @@ TOPIS_VIEW_URL = "https://topis.seoul.go.kr/notice/openNoticeView.do?blbdDivCd=0
 TOPIS_PUBLIC_LIST_URL = "https://topis.seoul.go.kr/notice/openNoticeList.do"
 TMONEY_LIST_URL = "https://pay.tmoney.co.kr/ncs/pct/comm/ReadNtcMttrNewsList.dev"
 TMONEY_VIEW_URL = "https://pay.tmoney.co.kr/ncs/pct/comm/ReadNtcMttrNews.dev?ntcSno={}"
+# 청약: SH 홈페이지(i-sh.co.kr)는 robots.txt에서 AI 수집기를 막고 있어서 직접 수집하지 않는다.
+# 대신 SH 공고를 정리해 보여 주는 서울주거포털(robots.txt: 모두 허용)과 청년몽땅정보통을 쓴다.
+HOUSING_BASE = "https://housing.seoul.go.kr"
+HOUSING_LEASE_URL = HOUSING_BASE + "/site/main/sh/publicLease/list?cp={}&supplyType=publicLease"
+HOUSING_NOTICE_URL = HOUSING_BASE + "/site/main/board/notice/list"
+YOUTH_SH_URL = "https://youth.seoul.go.kr/api/sh/list.do?key=2309250014"
 
 # 사이트에 "누가 왔는지" 알리는 이름표. 같은 사이트는 1초 넘게 쉬고 다시 요청한다.
 HEADERS = {
@@ -118,12 +133,13 @@ def strip_utm(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
 
 
-def make_item(title, url, source, at: datetime, summary, link: str | None = None) -> dict:
+def make_item(title, url, source, at: datetime, summary, link: str | None = None, key: str | None = None) -> dict:
     """모든 소스의 글을 같은 모양으로 맞춘다.
-    url은 같은 글 거르기에 쓰는 주소, link는 메일에 거는 주소(없으면 url과 같음)."""
+    url은 글 주소, link는 메일에 거는 주소(없으면 url), key는 같은 글 거르기에 쓰는 이름표(없으면 url)."""
     return {
         "title": clean_text(title),
         "url": url,
+        "key": key or strip_utm(url),
         "link": link or url,
         "source": source,
         "at": at.isoformat(timespec="minutes"),
@@ -220,18 +236,136 @@ TRAFFIC_SOURCES = {
 }
 
 
+def housing_key(title: str, day: str) -> str:
+    """세 곳에 같은 SH 공고가 겹쳐 나오므로, 공고명(띄어쓰기·괄호 정리)과 공고일로 같은 공고를 알아본다."""
+    name = re.sub(r"[\s()\[\]「」『』·.,]", "", clean_text(title))
+    return f"sh:{name}:{day}"
+
+
+def get_html(url: str) -> BeautifulSoup:
+    resp = requests.get(url, headers=HEADERS, timeout=20)
+    resp.raise_for_status()
+    resp.encoding = resp.apparent_encoding or "utf-8"
+    return BeautifulSoup(resp.text, "html.parser")
+
+
+def fetch_housing_lease(since: datetime) -> list[dict]:
+    """서울주거포털의 SH 공공임대 목록. 칸: 번호|청약유형|공고명|공고게시일|발표일|모집상태|담당부서|링크.
+    상세 페이지가 없어서 목록의 칸들을 근거 글로 쓴다."""
+    items = []
+    for page in (1, 2):
+        rows = get_html(HOUSING_LEASE_URL.format(page)).select("table tbody tr")
+        if not rows:
+            raise ValueError("목록 표를 찾지 못함 (사이트 모양이 바뀌었을 수 있음)")
+        too_old = False
+        for tr in rows:
+            tds = tr.find_all("td")
+            if len(tds) < 7:
+                continue
+            kind, title, posted, announce, status, dept = (clean_text(td.get_text(" ")) for td in tds[1:7])
+            try:
+                day = datetime.strptime(posted, "%Y-%m-%d").replace(tzinfo=KST)
+            except ValueError:
+                continue
+            if day.date() < since.date():
+                too_old = True
+                continue
+            a = tds[7].find("a") if len(tds) > 7 else None
+            link = a["href"] if a and a.get("href", "").startswith("http") else HOUSING_LEASE_URL.format(1)
+            summary = (f"청약유형: {kind}. 공고명: {title}. 공고게시일: {posted}. 발표일: {announce}. "
+                       f"모집상태: {status}. 담당부서: SH {dept}.")
+            item = make_item(title, link, "서울주거포털(SH 공공임대)", day, summary, key=housing_key(title, posted))
+            item["meta"] = {"kind": kind, "posted": posted, "announce": announce, "status": status, "dept": dept}
+            items.append(item)
+        if too_old:
+            break
+        time.sleep(PAUSE)
+    return items
+
+
+def fetch_housing_notice(since: datetime) -> list[dict]:
+    """서울주거포털 공지사항 (청년월세, 임차보증금 이자지원 등). 새 글만 상세 페이지 본문을 가져온다."""
+    items = []
+    for tr in get_html(HOUSING_NOTICE_URL).select("table tbody tr"):
+        tds = tr.find_all("td")
+        a = tr.find("a", href=True)
+        if len(tds) < 3 or not a:
+            continue
+        posted = clean_text(tds[2].get_text())
+        try:
+            day = datetime.strptime(posted, "%Y-%m-%d").replace(tzinfo=KST)
+        except ValueError:
+            continue
+        if day.date() < since.date():  # '상단고정' 글은 오래돼도 맨 위에 있어서 continue로 넘긴다
+            continue
+        found = re.search(r"/notice/(\d+)", a["href"])
+        if not found:
+            continue
+        url = f"{HOUSING_BASE}/site/main/board/notice/{found.group(1)}"
+        time.sleep(PAUSE)
+        detail = get_html(url).select_one("div.board-detail")
+        body = ""
+        if detail:
+            cells = sorted(detail.find_all("td"), key=lambda td: len(td.get_text()), reverse=True)
+            body = clean_text(cells[0].get_text(" ")) if cells else clean_text(detail.get_text(" "))
+        items.append(make_item(a.get_text(), url, "서울주거포털 공지", day, body, key=f"notice:{found.group(1)}"))
+    return items
+
+
+def fetch_youth_sh(since: datetime) -> list[dict]:
+    """청년몽땅정보통의 SH 공공임대 목록 (서울주거포털과 같은 공고가 많아 예비 소스로 씀).
+    칸: 번호|청약유형|공고명|공고일|발표일|담당부서"""
+    rows = get_html(YOUTH_SH_URL).select("table tbody tr")
+    if not rows:
+        raise ValueError("목록 표를 찾지 못함 (대기 화면이거나 사이트 모양이 바뀜)")
+    items = []
+    for tr in rows:
+        tds = [clean_text(td.get_text(" ")) for td in tr.find_all("td")]
+        if len(tds) < 6:
+            continue
+        kind, title, posted, announce, dept = tds[1:6]
+        try:
+            day = datetime.strptime(posted, "%Y-%m-%d").replace(tzinfo=KST)
+        except ValueError:
+            continue
+        if day.date() < since.date():
+            continue
+        summary = f"청약유형: {kind}. 공고명: {title}. 공고일: {posted}. 발표일: {announce}. 담당부서: SH {dept}."
+        item = make_item(title, YOUTH_SH_URL, "청년몽땅정보통(SH 공공임대)", day, summary, key=housing_key(title, posted))
+        item["meta"] = {"kind": kind, "posted": posted, "announce": announce, "status": "", "dept": dept}
+        items.append(item)
+    return items
+
+
+HOUSING_SOURCES = {
+    "서울주거포털 SH 공공임대": fetch_housing_lease,
+    "서울주거포털 공지": fetch_housing_notice,
+    "청년몽땅정보통 SH 공공임대": fetch_youth_sh,
+}
+
+
+def load_seen() -> set[str]:
+    try:
+        return set(json.loads(SEEN_FILE.read_text(encoding="utf-8")))
+    except (FileNotFoundError, ValueError):
+        return set()
+
+
+def save_seen(keys: set[str]) -> None:
+    SEEN_FILE.parent.mkdir(exist_ok=True)
+    SEEN_FILE.write_text(json.dumps(sorted(keys), ensure_ascii=False, indent=1), encoding="utf-8")
+
+
 # ---------------------------------------------------------------
 # 노드 다섯 개
 # ---------------------------------------------------------------
 def collect(state: State) -> dict:
-    if state["mode"] != "traffic":
-        todo = "SH·주택정보마당·청년몽땅정보통에서 새 공고를 모으고, 이미 보낸 공고는 뺄 예정"
-        return {"collected": [], "log": say("collect", todo)}
-
+    mode = state["mode"]
+    sources = TRAFFIC_SOURCES if mode == "traffic" else HOUSING_SOURCES
     since = datetime.now(KST) - timedelta(hours=state["hours"])
     log = say("collect", f"최근 {state['hours']}시간 글을 모음 ({since:%m-%d %H:%M} 이후)")
     gathered = []
-    for name, fetch in TRAFFIC_SOURCES.items():
+    for name, fetch in sources.items():
         try:
             got = fetch(since)
             log += say("collect", f"{name}: {len(got)}건")
@@ -240,16 +374,23 @@ def collect(state: State) -> dict:
             reason = "응답 없음" if isinstance(e, requests.RequestException) else type(e).__name__
             log += say("collect", f"{name}: 실패 ({reason}: {str(e)[:80]})")
 
-    # 같은 글 거르기: utm_ 꼬리표를 뗀 주소가 같으면 하나만 남김
-    unique, seen = [], set()
-    for item in sorted(gathered, key=lambda x: x["at"], reverse=True):
-        key = strip_utm(item["url"])
-        if key in seen:
+    # 같은 글 거르기: 교통은 주소, 청약은 '공고명+공고일'이 같으면 하나만 남긴다 (먼저 나온 소스를 남김)
+    unique, keys = [], set()
+    for item in gathered:
+        if item["key"] in keys:
             continue
-        seen.add(key)
+        keys.add(item["key"])
         unique.append(item)
+    unique.sort(key=lambda x: x["at"], reverse=True)
     if len(unique) < len(gathered):
-        log += say("collect", f"같은 주소 {len(gathered) - len(unique)}건을 뺌")
+        log += say("collect", f"같은 글 {len(gathered) - len(unique)}건을 뺌")
+
+    if mode == "housing":  # 이미 확인한 공고는 다시 보지 않는다 (30분마다 같은 공고로 AI를 부르지 않게)
+        seen = load_seen()
+        fresh = [it for it in unique if it["key"] not in seen]
+        if len(fresh) < len(unique):
+            log += say("collect", f"이미 확인한 공고 {len(unique) - len(fresh)}건을 뺌 ({SEEN_FILE})")
+        unique = fresh
     log += say("collect", f"모은 글 합계: {len(unique)}건")
     return {"collected": unique, "log": log}
 
@@ -359,22 +500,56 @@ def select_traffic(items: list[dict]) -> tuple[list[dict], list[str]]:
     return [items[n] for n in order], log
 
 
-def select(state: State) -> dict:
-    if state["mode"] != "traffic":
-        todo = "공고마다 한 건씩 점수를 매겨 기준 점수 이상만 통과시킬 예정"
-        return {"picked": [], "log": say("select", todo)}
+class HousingScore(BaseModel):
+    target: str = Field(description="공고가 말하는 신청 대상을 근거 글이나 공고 종류에서 짧게 적음. 알 수 없으면 '공고문 확인 필요'")
+    kind: str = Field(description="'모집공고', '당첨자 발표', '주거비 지원', '기타' 중 하나")
+    score: int = Field(description="선별 기준에 얼마나 맞는지 0~10점. 서울 청년이 바로 신청하거나 확인할 소식일수록 높게")
+    reason: str = Field(description="점수를 준 이유 한 문장 (한국어)")
 
+
+def select_housing(items: list[dict]) -> tuple[list[dict], list[str]]:
+    """공고마다 한 건씩 점수를 매긴다. 신청 자격처럼 다른 공고와 비교하지 않아도 판단할 수 있는 기준이라서다."""
+    system = ("너는 서울 청년을 위한 임대주택 알림 편집자다. 공고 하나를 읽고 선별 기준에 맞는 정도를 점수로 매긴다.\n"
+              f"선별 기준: {HOUSING_CRITERIA}\n"
+              "점수표 (근거 글에 적힌 것만 보고 판단한다):\n"
+              "- 8~10점: 청년 전용이거나 청년을 콕 집은 공고 (청년·대학생·1인 가구·원룸·행복주택·청년안심주택), "
+              "청년 대상 공고의 당첨자 발표, 청년 주거비 지원 소식\n"
+              "- 6~7점: 청년 전용은 아니지만 나이 제한이 없어 청년도 신청할 수 있는 일반 임대 모집공고 "
+              "(장기전세, 국민임대, 영구임대 예비입주자, 재개발임대 등). '청년 전용이 아니다'는 감점 이유가 아니다\n"
+              "- 3~5점: 청년과 관계가 애매한 공지, 일정 변경만 알리는 공고\n"
+              "- 0~2점: 다른 계층만 신청할 수 있는 공고 (신혼부부·출산 가구·고령자·장애인·특정 직업군), "
+              "분양·상가·토지, 모집이 끝난 공고\n"
+              "참고: '미리내집'은 신혼부부·출산 가구 대상 장기전세다. '모집마감'이면 0~2점.")
+    picked, log = [], []
+    for it in items:
+        try:
+            sc = ask_llm(system, f"제목: {it['title']}\n출처: {it['source']}\n근거 글: {it['summary'][:1500]}", HousingScore)
+        except Exception as e:
+            log += say("select", f"✘ 점수 실패 {it['title'][:40]} ({type(e).__name__}) → 이번엔 건너뜀")
+            continue
+        mark = "✔ 고름" if sc.score >= HOUSING_MIN_SCORE else "✘ 탈락"
+        log += say("select", f"{mark} {sc.score}점 [{sc.kind}] {it['title'][:45]} — 대상: {sc.target[:30]} / {sc.reason}")
+        if sc.score >= HOUSING_MIN_SCORE:
+            picked.append({**it, "score": sc.score})
+    picked.sort(key=lambda x: x["score"], reverse=True)
+    return picked, log
+
+
+def select(state: State) -> dict:
     items = state["collected"]
     if not items:  # 모은 글이 없으면 AI를 부르지 않는다
         return {"picked": [], "log": say("select", "모은 글이 0건이라 선별을 건너뜀 (LLM 호출 안 함)")}
+    if state["mode"] == "housing":
+        log = say("select", f"{len(items)}건을 한 건씩 점수 매김 (기준 {HOUSING_MIN_SCORE}점 이상)")
+        picked, lines = select_housing(items)
+        return {"picked": picked, "log": log + lines + say("select", f"고른 공고: {len(picked)}건")}
+
     log = say("select", f"{len(items)}건을 한 번에 비교해서 고름")
     try:
         picked, lines = select_traffic(items)
     except Exception as e:  # AI 호출이 실패해도 실행은 멈추지 않는다
         return {"picked": [], "log": log + say("select", f"실패 ({type(e).__name__}: {str(e)[:80]}) → 0건으로 진행")}
     return {"picked": picked, "log": log + lines + say("select", f"고른 기사: {len(picked)}건")}
-
-
 
 
 # ---------------------------------------------------------------
@@ -398,12 +573,74 @@ WRITER_SYSTEM = (
 )
 
 
-def draft(item: dict, feedback: str | None = None) -> dict:
-    """기사 하나로 카드(headline, summary, why, evidence)를 쓴다. feedback이 있으면 고쳐 쓴다."""
+class HousingDraft(BaseModel):
+    headline: str = Field(description="카드 제목. 한국어 30자 안팎")
+    who: str = Field(description="신청 대상. 근거 글에 적힌 만큼만 짧게. 적혀 있지 않으면 '공고문에서 확인하세요'")
+    period: str = Field(description="근거 글에 적힌 날짜(공고게시일·발표일·지급일 등)를 이름과 함께 그대로. "
+                                    "적혀 있지 않으면 '공고문에서 확인하세요'")
+    summary: str = Field(description="근거 글에 있는 내용만 한국어 1~2문장으로 정리")
+    why: str = Field(description="서울에 사는 청년 독자가 무엇을 하면 좋은지 한국어 한 문장. "
+                                 "근거에 없는 자격 조건·금액·날짜는 쓰지 않는다")
+    evidence: list[str] = Field(description="근거가 된 원문 구절을 글자 그대로 복사 (1~3개, 각 60자 이내)")
+
+
+WRITER_SYSTEM_HOUSING = (
+    "너는 서울 청년을 위한 임대주택 알림 기자다. 주어진 근거 글만 읽고 카드 한 장을 쓴다.\n"
+    "- 모든 칸은 한국어로 쓴다.\n"
+    "- 근거 글은 공고 목록의 칸(청약유형, 공고명, 날짜, 모집상태)뿐일 수 있다. 그때는 적힌 것만 옮기고, "
+    "신청 자격·소득 기준·임대료처럼 적혀 있지 않은 것은 절대 지어내지 말고 '공고문에서 확인하세요'라고 쓴다.\n"
+    "- 날짜는 원문 그대로 옮긴다. '발표일'을 '마감일'로 바꿔 부르지 않는다.\n"
+    "- summary는 '누가 무엇을 모집/발표/지급하는지'를 완전한 문장 1~2개로 쓴다. 한 단어로 끝내지 않는다.\n"
+    "- why는 독자에게 건네는 권유 한 문장이고 '~세요.'로 끝낸다. 이 지시문의 말을 그대로 옮겨 적지 않는다.\n"
+    "- evidence에는 원문 구절을 한 글자도 바꾸지 않고 복사한다.\n\n"
+    "예시) 근거: '청약유형: 행복주택. 공고명: 2026년 2차 행복주택 입주자 모집공고. 공고게시일: 2026-11-02. "
+    "발표일: 2027-03-10. 모집상태: 모집중. 담당부서: SH 공공주택공급부.'\n"
+    "  headline: 2026년 2차 행복주택 입주자 모집\n"
+    "  who: 공고문에서 확인하세요\n"
+    "  period: 공고 2026-11-02 · 발표 2027-03-10\n"
+    "  summary: SH가 2026년 2차 행복주택 입주자를 모집하고 있습니다. 당첨자 발표일은 2027-03-10입니다.\n"
+    "  why: 신청할 수 있는지 공고문에서 자격과 서류를 바로 확인해 보세요.\n"
+    "  evidence: ['2026년 2차 행복주택 입주자 모집공고', '발표일: 2027-03-10']"
+)
+
+
+def summary_text(meta: dict) -> str:
+    """공고 목록에서 온 글의 요약. 근거가 목록 칸뿐이라 AI가 보탤 내용이 없으므로, 코드가 칸을 이어 문장으로 만든다."""
+    text = f"SH {meta['dept']}에서 {meta['posted']}에 올린 {meta['kind']} 공고입니다."
+    status = meta.get("status") or ""
+    if status in ("모집중", "모집예정"):
+        text += f" 현재 {status}입니다."
+    elif status and status != "-":
+        text += f" 모집상태는 '{status}'입니다."
+    if meta.get("announce") and meta["announce"] != "-":
+        text += f" 발표일은 {meta['announce']}입니다."
+    return text
+
+
+def period_text(meta: dict) -> str:
+    """목록 칸으로 일정 줄을 만든다. 날짜를 AI에게 맡기지 않아서 빠지거나 바뀌지 않는다."""
+    parts = [f"공고 {meta['posted']}"]
+    if meta.get("announce") and meta["announce"] != "-":
+        parts.append(f"발표 {meta['announce']}")
+    if meta.get("status") and meta["status"] != "-":
+        parts.append(meta["status"])
+    return " · ".join(parts)
+CARD_FIELDS = {"traffic": ("headline", "summary", "why"),
+               "housing": ("headline", "who", "period", "summary", "why")}
+
+
+def draft(item: dict, mode: str = "traffic", feedback: str | None = None) -> dict:
+    """기사 하나로 카드를 쓴다. 교통은 headline·summary·why, 청약은 여기에 who·period를 더한다."""
     user = (f"제목: {item['title']}\n출처: {item['source']}\n올린 시각: {item['at'][:16]}\n\n"
             f"근거 원문:\n{item['summary']}")
     if feedback:
         user += f"\n\n먼저 쓴 카드가 검수에서 떨어졌다. 문제: {feedback}\n문제를 고쳐서 다시 써라."
+    if mode == "housing":
+        card = ask_llm(WRITER_SYSTEM_HOUSING, user, HousingDraft).model_dump()
+        if item.get("meta"):  # 공고 목록에서 온 글은 일정과 요약을 코드가 채운다
+            card["period"] = period_text(item["meta"])
+            card["summary"] = summary_text(item["meta"])
+        return card
     return ask_llm(WRITER_SYSTEM, user, Draft).model_dump()
 
 
@@ -418,13 +655,11 @@ def report(payload: dict) -> dict:
     """Send로 받은 기사 한 건을 요약한다. (payload = {"mode", "item"})"""
     item = payload["item"]
     title = item["title"][:35]
-    if payload["mode"] != "traffic":
-        return {"drafted": [], "log": say("report", "청약 모드 요약은 아직 만들지 않음")}
     if len(item["summary"]) < MIN_SUMMARY:  # 근거가 너무 짧으면 지어낼 위험이 있어 뺀다
         return {"drafted": [], "log": say("report", f"제외: {title} — 근거 글이 {len(item['summary'])}자뿐 "
                                                    f"(기준 {MIN_SUMMARY}자)")}
     try:
-        card = draft(item)
+        card = draft(item, payload["mode"])
     except Exception as e:  # 한 기사가 실패해도 다른 기사는 계속
         return {"drafted": [], "log": say("report", f"실패: {title} ({type(e).__name__}: {str(e)[:60]})")}
     return {"drafted": [{"item": item, "card": card}],
@@ -478,12 +713,31 @@ def time_word_in_source(word: str, source: str) -> bool:
     return False
 
 
+ECHO_WORDS = ("한마디", "듣지 않는다", "근거 글", "근거 원문", "지어내", "지시문", "카드")
+
+
+def shape_check(card: dict) -> list[str]:
+    """내용이 맞아도 읽을 수 없는 카드를 거른다: 지시문을 따라 적은 말, 한 단어 요약, 끝맺지 않은 권유."""
+    problems = []
+    for field, text in card.items():
+        if field == "evidence":
+            continue
+        for w in ECHO_WORDS:
+            if w in text:
+                problems.append(f"{field}에 지시문을 옮겨 적은 말 '{w}'이 있음")
+    if len(squash(card.get("summary", ""))) < 15:
+        problems.append("summary가 너무 짧음 (완전한 문장 1~2개로 써야 함)")
+    if not re.search(r"(요|다)[.!]?$", card.get("why", "").strip()):
+        problems.append("why가 문장으로 끝나지 않음 ('~세요.'로 끝내야 함)")
+    return problems
+
+
 def code_check(item: dict, card: dict) -> list[str]:
     """LLM 없이 코드로 확인할 수 있는 것: 한국어인지, 숫자가 근거에 있는지, 근거 구절이 원문에 그대로 있는지."""
     problems = []
     source = item["title"] + " " + item["summary"]
     source_numbers = {str(int(n)) for n in re.findall(r"\d+", source)}
-    for field in ("headline", "summary", "why"):
+    for field in [k for k in card if k != "evidence"]:
         text = card.get(field, "")
         if korean_ratio(text) < 0.5:
             problems.append(f"{field}가 한국어가 아님")
@@ -498,6 +752,7 @@ def code_check(item: dict, card: dict) -> list[str]:
         for word in time_words(text):
             if not time_word_in_source(word, source):
                 problems.append(f"{field}에 근거에 없는 때·기간 '{word}'")
+    problems += shape_check(card)
     if not card.get("evidence"):
         problems.append("근거 구절(evidence)이 없음")
     for quote in card.get("evidence", []):
@@ -536,13 +791,16 @@ class Judgment(BaseModel):
 
 
 JUDGE_SYSTEM = (
-    "너는 깐깐한 뉴스레터 검수자다. 카드(headline, summary, why)의 문장을 하나도 빠짐없이 쪼개서 "
+    "너는 깐깐한 뉴스레터 검수자다. 카드(headline, summary, why 등 모든 칸)의 문장을 하나도 빠짐없이 쪼개서 "
     "하나씩 근거 원문과 대조한다.\n"
     "- 원문에 없는 역·노선·장소·기관 이름, 숫자, 날짜, 기간, 운행 중단·무정차·연장 같은 사실은 supported=false다.\n"
     "- 원문보다 부풀린 말(일부 정류소인데 '모든 버스 중단')도 supported=false다.\n"
     "- 상식처럼 보여도 원문에 적혀 있지 않으면 supported=false다.\n"
     "- 말을 바꿔 쓰거나 날짜 형식을 바꾼 것(12. 19. → 12월 19일)은 문제가 아니다.\n"
-    "- 사실이 들어 있지 않은 순수한 권유('다른 노선을 확인하세요')는 kind=조언이다.\n"
+    "- 사실이 들어 있지 않은 순수한 권유('다른 노선을 확인하세요', '공고문에서 확인하세요')는 kind=조언이다.\n"
+    "- 근거 원문이 '칸 이름: 값' 모양의 공고 목록일 수 있다. 칸 이름을 줄여 부르는 것(공고게시일→공고, 발표일→발표)은 "
+    "문제가 아니다. 공고명에 '모집공고'가 있으면 '모집한다'는 근거가 있고, 담당부서가 SH면 'SH가'라고 써도 된다. "
+    "이때 source_quote에는 그 칸을 '칸 이름: 값' 그대로 복사한다.\n"
     "- '~하니', '~이므로', '~라서', '~어서' 앞부분은 이유로 든 '사실'이다. 반드시 따로 떼어 확인한다.\n\n"
     "예시) 원문: '3일(목) 공사로 2번 출구를 폐쇄합니다.'\n"
     "  why: '공사가 다음 주까지 계속되니 다른 출구를 이용하세요'\n"
@@ -551,11 +809,32 @@ JUDGE_SYSTEM = (
 )
 
 
+def code_verified_fields(item: dict, card: dict) -> set[str]:
+    """코드가 이미 맞다고 확인할 수 있는 칸. 이 칸은 AI 검수자에게 다시 묻지 않는다.
+    - period, summary: 공고 목록의 칸을 코드가 그대로 이어 만든 칸
+    - who: '공고문에서 확인하세요'처럼 사실을 말하지 않는 칸
+    - headline: 원문 제목을 거의 그대로 쓴 칸"""
+    done = set()
+    if item.get("meta") and card.get("period") == period_text(item["meta"]):
+        done.add("period")
+    if item.get("meta") and card.get("summary") == summary_text(item["meta"]):
+        done.add("summary")
+    if "who" in card and "공고문에서 확인" in card["who"] and len(card["who"]) <= 30:
+        done.add("who")
+    if quote_in_source(card.get("headline"), squash(item["title"])):
+        done.add("headline")
+    return done
+
+
 def llm_check(item: dict, card: dict) -> list[str]:
     """요약을 쓴 호출과 다른, 새 호출로 검사한다 (자기 글을 자기가 채점하지 않게).
     AI는 문장마다 '사실/조언'과 근거 구절만 적고, 합격·불합격은 코드가 정한다."""
+    skip = code_verified_fields(item, card)
+    fields = {k: v for k, v in card.items() if k != "evidence" and k not in skip}
+    if not fields:
+        return []
     user = (f"[근거 원문]\n제목: {item['title']}\n{item['summary']}\n\n"
-            f"[카드]\nheadline: {card['headline']}\nsummary: {card['summary']}\nwhy: {card['why']}")
+            "[카드]\n" + "\n".join(f"{k}: {v}" for k, v in fields.items()))
     judged = ask_llm(JUDGE_SYSTEM, user, Judgment)
     if SHOW_CLAIMS:
         for c in judged.claims:
@@ -582,9 +861,6 @@ def check(item: dict, card: dict) -> tuple[list[str], str]:
 
 
 def verify(state: State) -> dict:
-    if state["mode"] != "traffic":
-        return {"verified": [], "rejected": [], "log": say("verify", "청약 모드 검수는 아직 만들지 않음")}
-
     verified, rejected = [], []
     log = say("verify", f"{len(state['drafted'])}건 검수 시작")
     for d in state["drafted"]:
@@ -607,7 +883,7 @@ def verify(state: State) -> dict:
                 break
             rewrites += 1
             try:
-                card = draft(item, feedback=" / ".join(problems))
+                card = draft(item, state["mode"], feedback=" / ".join(problems))
                 log += say("verify", f"→ 문제를 알려 주고 다시 씀: {card['headline']}")
             except Exception as e:
                 log += say("verify", f"→ 다시 쓰기 실패 ({type(e).__name__}), 건너뜀")
@@ -620,19 +896,32 @@ def verify(state: State) -> dict:
 # ---------------------------------------------------------------
 # 5단계: 발행 (publish) — Gmail로 HTML 메일. DRY_RUN이 정확히 "0"일 때만 진짜로 보낸다
 # ---------------------------------------------------------------
-SOURCE_COLORS = {"TOPIS 교통정보센터": "#1565c0", "서울시 교통 누리집": "#2e7d32", "티머니": "#ef6c00"}
+SOURCE_COLORS = {"TOPIS 교통정보센터": "#1565c0", "서울시 교통 누리집": "#2e7d32", "티머니": "#ef6c00",
+                 "서울주거포털(SH 공공임대)": "#6a1b9a", "청년몽땅정보통(SH 공공임대)": "#ad1457",
+                 "서울주거포털 공지": "#00838f"}
+EMAIL_STYLE = {
+    "traffic": {"title": "🚇 출근길 교통 브리핑", "sub": "서울 버스·지하철·교통카드 소식", "tag": "출근길 교통 브리핑",
+                "point": "출근길 포인트",
+                "footer": "서울시 교통분야 누리집(공공누리 제4유형), 서울시 교통정보센터 TOPIS, 티머니 공지를 "
+                          "AI가 요약하고 자동 검수한 개인 뉴스레터입니다. 정확한 내용은 원문에서 확인하세요."},
+    "housing": {"title": "🏠 청년 임대주택 새 공고 알림", "sub": "서울 청년이 신청할 수 있는 SH 임대·주거 지원 소식",
+                "tag": "청약 알림", "point": "청년 포인트",
+                "footer": "서울주거포털과 청년몽땅정보통에 올라온 SH 공고·공지를 AI가 요약하고 자동 검수한 개인 알림입니다. "
+                          "신청 자격과 일정은 반드시 SH 공고문 원문에서 확인하세요."},
+}
 
 
-def build_email(items: list[dict]) -> tuple[str, str, str]:
+def build_email(items: list[dict], mode: str = "traffic") -> tuple[str, str, str]:
     """(제목, HTML 본문, 글자 본문)을 만든다."""
+    style = EMAIL_STYLE[mode]
     today = datetime.now(KST)
     weekday = "월화수목금토일"[today.weekday()]
     date_text = f"{today.month}월 {today.day}일({weekday})"
     e = html.escape
     if items:
-        subject = f"[출근길 교통 브리핑] {date_text} · {len(items)}건"
+        subject = f"[{style['tag']}] {date_text} · {len(items)}건"
     else:
-        subject = f"[출근길 교통 브리핑] {date_text} · 오늘은 새 소식이 없습니다"
+        subject = f"[{style['tag']}] {date_text} · 오늘은 새 소식이 없습니다"
 
     cards, lines = [], [subject, ""]
     for i, it in enumerate(items, 1):
@@ -642,30 +931,43 @@ def build_email(items: list[dict]) -> tuple[str, str, str]:
   <div style="font-size:12px;color:#fff;background:{color};display:inline-block;padding:2px 8px;border-radius:10px">{e(it['source'])}</div>
   <span style="font-size:12px;color:#888;margin-left:6px">{e(it['at'][:10])}</span>
   <h2 style="font-size:17px;margin:10px 0 6px;color:#222">{i}. {e(it['card_headline'])}</h2>
+  {extra_rows(it)}
   <p style="font-size:14px;line-height:1.6;margin:0 0 10px;color:#333">{e(it['card_summary'])}</p>
   <div style="font-size:14px;line-height:1.5;background:#fff8e1;border-left:4px solid #ffb300;padding:8px 10px;color:#5d4037">
-    💡 <b>출근길 포인트</b> · {e(it['card_why'])}</div>
+    💡 <b>{style['point']}</b> · {e(it['card_why'])}</div>
   <p style="font-size:12px;margin:10px 0 0"><a href="{e(it['link'])}" style="color:{color}">원문 보기</a>
     <span style="color:#999"> · 출처: {e(it['source'])}</span></p>
 </div>""")
-        lines += [f"{i}. {it['card_headline']} ({it['source']})", f"   {it['card_summary']}",
+        lines += [f"{i}. {it['card_headline']} ({it['source']})"]
+        if "card_who" in it:
+            lines += [f"   대상: {it['card_who']}", f"   일정: {it['card_period']}"]
+        lines += [f"   {it['card_summary']}",
                   f"   💡 {it['card_why']}", f"   원문: {it['link']}", ""]
     if not items:
         cards.append('<div style="padding:24px;text-align:center;color:#666;background:#fff;border-radius:10px">'
                      "오늘은 출근길에 영향을 줄 새 소식이 없습니다.<br>평소처럼 출발하세요! 🚌🚇</div>")
         lines.append("오늘은 출근길에 영향을 줄 새 소식이 없습니다.")
 
-    footer = ("서울시 교통분야 누리집(공공누리 제4유형), 서울시 교통정보센터 TOPIS, 티머니 공지를 "
-              "AI가 요약하고 자동 검수한 개인 뉴스레터입니다. 정확한 내용은 원문에서 확인하세요.")
+    footer = style["footer"]
     body = f"""<!DOCTYPE html><html><body style="margin:0;background:#f4f6f8;font-family:'Malgun Gothic',sans-serif">
 <div style="max-width:600px;margin:0 auto;padding:20px">
-  <h1 style="font-size:20px;margin:0 0 4px">🚇 출근길 교통 브리핑</h1>
-  <p style="font-size:13px;color:#666;margin:0 0 16px">{date_text} · 서울 버스·지하철·교통카드 소식</p>
+  <h1 style="font-size:20px;margin:0 0 4px">{style['title']}</h1>
+  <p style="font-size:13px;color:#666;margin:0 0 16px">{date_text} · {style['sub']}</p>
   {''.join(cards)}
   <p style="font-size:11px;color:#999;line-height:1.5">{e(footer)}</p>
 </div></body></html>"""
     lines += ["", footer]
     return subject, body, "\n".join(lines)
+
+
+def extra_rows(it: dict) -> str:
+    """청약 카드에만 '대상'과 '일정' 줄을 넣는다."""
+    if "card_who" not in it:
+        return ""
+    e = html.escape
+    return ('<table style="font-size:13px;margin:0 0 8px;color:#444;border-collapse:collapse">'
+            f'<tr><td style="padding:2px 8px 2px 0;color:#888">대상</td><td>{e(it["card_who"])}</td></tr>'
+            f'<tr><td style="padding:2px 8px 2px 0;color:#888">일정</td><td>{e(it["card_period"])}</td></tr></table>')
 
 
 def send_email(subject: str, body_html: str, body_text: str) -> int:
@@ -687,25 +989,42 @@ def send_email(subject: str, body_html: str, body_text: str) -> int:
 
 
 def publish(state: State) -> dict:
-    if state["mode"] != "traffic":
-        return {"log": say("publish", "청약 모드 발행은 아직 만들지 않음")}
-
+    mode = state["mode"]
     items = state["verified"]
-    subject, body_html, body_text = build_email(items)
+    dry_run = os.getenv("DRY_RUN", "").strip() != "0"
+
+    if mode == "housing" and not items:  # 청약 알림은 새 공고가 있을 때만 보낸다
+        log = say("publish", "보낼 새 공고가 없어서 메일을 보내지 않음")
+        return {"log": log + remember_seen(state, dry_run)}
+
+    subject, body_html, body_text = build_email(items, mode)
     Path("out").mkdir(exist_ok=True)
-    preview = Path("out") / f"{datetime.now(KST):%Y-%m-%d_%H%M}_traffic.html"
+    preview = Path("out") / f"{datetime.now(KST):%Y-%m-%d_%H%M}_{mode}.html"
     preview.write_text(body_html, encoding="utf-8")
     log = say("publish", f"메일 준비: '{subject}' (미리보기: {preview})")
 
-    if os.getenv("DRY_RUN", "").strip() != "0":
+    if dry_run:
         print("\n" + "-" * 60 + "\n" + body_text + "\n" + "-" * 60)
-        return {"log": log + say("publish", "시험 실행(DRY_RUN≠0): 보내지 않음. 미리보기 파일을 브라우저로 열어 보세요")}
+        log += say("publish", "시험 실행(DRY_RUN≠0): 보내지 않음. 미리보기 파일을 브라우저로 열어 보세요")
+        return {"log": log + remember_seen(state, dry_run)}
     try:
         n = send_email(subject, body_html, body_text)
         log += say("publish", f"발송 완료: 기사 {len(items)}건을 {n}명에게 보냄")
-    except Exception as ex:  # 보내기 실패는 숨기지 않고 기록한다 (main에서 실패 신호로 끝냄)
+        log += remember_seen(state, dry_run)
+    except Exception as ex:  # 보내기 실패는 숨기지 않고 기록한다 (main에서 실패 신호로 끝냄). 다음에 다시 시도하도록 기억하지 않음
         log += say("publish", f"발송 실패 ({type(ex).__name__}: {str(ex)[:100]})")
     return {"log": log}
+
+
+def remember_seen(state: State, dry_run: bool) -> list[str]:
+    """청약 모드: 이번에 확인한 공고를 모두 기억해서 다음 실행 때 다시 보지 않는다. 시험 실행 때는 기억하지 않는다."""
+    if state["mode"] != "housing" or not state["collected"]:
+        return []
+    if dry_run:
+        return say("publish", f"시험 실행이라 확인한 공고 {len(state['collected'])}건을 기억하지 않음 (다음에도 다시 확인)")
+    seen = load_seen() | {it["key"] for it in state["collected"]}
+    save_seen(seen)
+    return say("publish", f"확인한 공고 {len(state['collected'])}건을 {SEEN_FILE}에 기억함 (전체 {len(seen)}건)")
 
 
 # ---------------------------------------------------------------
@@ -806,7 +1125,8 @@ def test_verify() -> None:
 def main():
     parser = argparse.ArgumentParser(description="뉴스레터 에이전트")
     parser.add_argument("--mode", choices=["traffic", "housing"], required=True)
-    parser.add_argument("--hours", type=int, default=24, help="최근 몇 시간 안의 글을 모을지")
+    parser.add_argument("--hours", type=int, default=None,
+                        help="최근 몇 시간 안의 글을 모을지 (기본: 교통 24, 청약 72 — 청약은 날짜만 있어서 넉넉히)")
     parser.add_argument("--show-graph", action="store_true", help="그래프 그림(Mermaid)을 출력")
     parser.add_argument("--test-verify", action="store_true", help="검수가 틀린 요약을 거르는지 시험")
     args = parser.parse_args()
@@ -815,6 +1135,8 @@ def main():
         test_verify()
         return
 
+    if args.hours is None:
+        args.hours = 24 if args.mode == "traffic" else 72
     graph = build_graph()
     if args.show_graph:
         print(graph.get_graph().draw_mermaid())

@@ -19,7 +19,7 @@ LangGraph로 수집 → 선별 → 요약 → 검수 → 발행 다섯 노드를
 | 모드 | 독자 문장 | 실행 주기 |
 |---|---|---|
 | `traffic` (1차, 과제 제출용) | 나는 서울에서 대중교통으로 출퇴근하는 사람에게 버스·지하철·교통카드 소식을 매일 아침 7시에 보낸다. 독자는 이 소식을 보고 출근길을 미리 바꾸거나 교통카드 혜택을 챙길 수 있다. | 매일 07:00 KST |
-| `housing` (2차, 추가) | 나는 서울에 사는 무주택 청년(1인 가구)에게 SH 청약·임대 새 공고를 새 공고가 뜰 때마다 보낸다. 독자는 이 소식을 보고 신청할지 바로 정할 수 있다. ← 독자는 사용자에게 확인하고 바꾼다 | 30분마다 확인, 새 공고가 있을 때만 발송 |
+| `housing` (2차, 추가) | 나는 서울에 사는 만 19~39세 무주택 청년에게 SH 임대주택 모집공고·당첨자 발표와 청년 주거비 지원 소식을 새 소식이 뜰 때마다 보낸다. 독자는 이 소식을 보고 신청할지 바로 정할 수 있다. | 30분마다 확인, 새 공고가 있을 때만 발송 |
 
 **LH 공고는 쓰지 않는다.** API 키가 필요한 소스도 쓰지 않는다. 키는 OpenAI와 Gmail 앱 비밀번호만 쓴다.
 
@@ -31,9 +31,10 @@ LangGraph로 수집 → 선별 → 요약 → 검수 → 발행 다섯 노드를
 | traffic | 서울시 교통정보센터 TOPIS 공지사항 `https://topis.seoul.go.kr/notice/openNoticeList.do` (목록 JSON: `POST /notice/selectNoticeList.do`) | scraping | 확인됨 (2026-12-21). 서울교통공사 대신 채택: 서울교통공사 긴급 공지도 `[서울교통공사]` 표시로 함께 올라옴 |
 | traffic | 티머니 공지사항 `https://pay.tmoney.co.kr/ncs/pct/comm/ReadNtcMttrNewsList.dev` | scraping | 확인됨 (2026-12-21). 상세: `ReadNtcMttrNews.dev?ntcSno=<번호>` |
 | ~~traffic~~ | ~~서울교통공사 홈페이지 공지사항~~ | - | 제외: 사이트가 연결을 끊어 robots.txt·약관 확인 불가 (`docs/source_check.md`) |
-| housing | SH 공고 게시판 `https://www.i-sh.co.kr` | scraping | 확인됨 (로그인 없는 공개 게시판) |
-| housing | 서울시 주택정보마당 `https://housing.seoul.go.kr` (SH 임대/분양 정보) | scraping | 확인됨 |
-| housing | 청년몽땅정보통 SH 공공임대 `https://youth.seoul.go.kr` | scraping | 확인됨 |
+| housing | ~~SH 공고 게시판 `https://www.i-sh.co.kr`~~ | - | **제외**: robots.txt가 ClaudeBot·GPTBot 등 AI 수집기를 막음. 메일의 '원문 보기' 링크로만 씀 |
+| housing | 서울주거포털 SH 공공임대 목록 `https://housing.seoul.go.kr/site/main/sh/publicLease/list` | scraping | 채택 (robots.txt `Allow: /`, 서버가 표로 바로 줌) |
+| housing | 서울주거포털 공지사항 `https://housing.seoul.go.kr/site/main/board/notice/list` | scraping | 채택 (청년월세·이자지원 등 청년 주거비 소식) |
+| housing | 청년몽땅정보통 SH 공공임대 `https://youth.seoul.go.kr/api/sh/list.do?key=2309250014` | scraping | 예비 소스 (서울주거포털과 같은 공고, robots.txt 없음, 대기 화면이 뜨면 실패로 기록하고 넘어감) |
 
 규칙:
 - scraping 전에 그 사이트의 `robots.txt`와 이용약관에서 자동 수집이 허용되는지 확인하고, 결과를 `docs/source_check.md`에 적는다. 막혀 있으면 그 소스는 빼고 사용자에게 대체 후보를 제안한다.
@@ -50,7 +51,7 @@ LangGraph로 수집 → 선별 → 요약 → 검수 → 발행 다섯 노드를
 ```
 
 - 같은 글 거르기: traffic은 URL(utm_ 꼬리표 제거) 기준, housing은 세 곳이 같은 SH 공고를 보여 주므로 **공고 제목(공백·괄호 정리) + 공고일** 기준.
-- housing은 목록에 제목만 있으면 상세 페이지 본문을 가져와 `summary`에 넣는다 (앞 2000자까지).
+- housing의 SH 공고 목록은 상세 페이지가 없어서, 목록의 칸(청약유형·공고명·공고게시일·발표일·모집상태·담당부서)을 근거 글로 쓴다. 근거에 없는 자격·금액은 지어내지 않고 '공고문에서 확인하세요'라고 쓴다. 공지사항은 상세 페이지 본문을 가져온다.
 
 ## 그래프 구조
 
